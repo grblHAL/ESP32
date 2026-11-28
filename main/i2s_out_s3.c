@@ -44,6 +44,8 @@
 
 #include "i2s_out.h"
 
+#include <stdatomic.h>
+
 #define DMA_SAMPLE_COUNT 64 /* number of samples per DMA buffer */
 #define I2S_OUT_DMABUF_COUNT 5  /* number of DMA buffers to store data */
 #define I2S_OUT_DMABUF_LEN 256 /* maximum size in bytes (4092 is DMA's limit) */
@@ -70,7 +72,7 @@ static struct {
     bool initialized;
     bool stepping;
     uint32_t min_samples;
-    volatile uint32_t port_data;
+    atomic_uint_least32_t port_data;
     volatile uint32_t step_data;
     i2s_samples_t cfg;
     dma_descriptor_t *prev;
@@ -116,10 +118,10 @@ void IRAM_ATTR i2s_out_write (uint8_t pin, bool val)
 {
     static uint32_t buf = 0xFFFFFFFF;
 
-    if(val)
-        i2s_out.port_data |= bit(pin);
+    if (val)
+        atomic_fetch_or(&i2s_out.port_data, bit(pin));
     else
-        i2s_out.port_data &= ~bit(pin);
+        atomic_fetch_and(&i2s_out.port_data, ~bit(pin));
 
     if(i2s_out.port_data != buf) {
 
@@ -161,7 +163,7 @@ void IRAM_ATTR i2s_out_push_step (i2s_pulse_t pulse)
     if(pulse.dir_changed)
         num.delay_samples = i2s_out.cfg.delay_samples;
     if(pulse.step) {
-        step_data = i2s_out.step_data | i2s_out.port_data;
+        step_data = i2s_out.step_data | atomic_load(&i2s_out.port_data);
         num.step_samples = i2s_out.cfg.step_samples;
     }
 
