@@ -96,14 +96,13 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //
 
 static bool enet_enabled;
-static char if_name[NETIF_NAMESIZE] = "";
-static stream_type_t active_stream = StreamType_Null;
-static network_settings_t network, ethernet;
-static network_services_t services = {0}, allowed_services;
+static network_settings_t ethernet;
+static network_services_t allowed_services;
 static uint32_t nvs_address;
 static uint8_t mac_addr[6] = {0};
+static esp_netif_t *eth_netif;
 static esp_netif_ip_info_t *ip_info = NULL;
-static network_flags_t network_status = {};
+static netadapter_t network;
 
 static networking_get_info wifi_get_info;
 
@@ -131,7 +130,6 @@ static bool parse_ip4_addr (const char *value, ip4_addr_t *addr)
     return true;
 }
 
-
 static char *enet_ip_address (void)
 {
     static char ip[IPADDR_STRLEN_MAX];
@@ -147,15 +145,15 @@ static network_info_t *get_info (const char *interface)
 {
     static network_info_t info = {};
 
-    if(interface == if_name) {
+    if(interface == network.if_name) {
 
-        memcpy(&info.status, &network, sizeof(network_settings_t));
+        memcpy(&info.status, &network.cfg, sizeof(network_settings_t));
 
-        info.interface = (const char *)if_name;
+        info.interface = (const char *)network.if_name;
         info.is_ethernet = true;
-        info.link_up = network_status.link_up;
+        info.link_up = network.status.link_up;
         info.mbps = 100;
-        info.status.services = services;
+        info.status.services = network.services;
         *info.mac = *info.status.ip = *info.status.gateway = *info.status.mask = '\0';
 
         struct netif *netif = netif_default;
@@ -164,7 +162,7 @@ static network_info_t *get_info (const char *interface)
 
             sprintf(info.mac, MAC_FORMAT_STRING, mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]);
 
-            if(network_status.link_up) {
+            if(network.status.link_up) {
                 strcpy(info.status.ip, enet_ip_address());
                 ip4addr_ntoa_r(netif_ip_gw4(netif), info.status.gateway, IP4ADDR_STRLEN_MAX);
                 ip4addr_ntoa_r(netif_ip_netmask4(netif), info.status.mask, IP4ADDR_STRLEN_MAX);
@@ -184,57 +182,45 @@ static network_info_t *get_info (const char *interface)
 
 static void status_event_out (void *data)
 {
-    networking.event(if_name, (network_status_t){ .value = (uint32_t)data });
+    networking.event(network.if_name, (network_status_t){ .value = (uint32_t)data });
 }
 
 static void status_event_publish (network_flags_t changed)
 {
-    task_add_immediate(status_event_out, (void *)((network_status_t){ .changed = changed, .flags = network_status }).value);
+    task_add_immediate(status_event_out, (void *)((network_status_t){ .changed = changed, .flags = network.status }).value);
 }
 
 static void lwIPHostTimerHandler (void *arg)
 {
-    if(services.mask)
-        sys_timeout(STREAM_POLL_INTERVAL, lwIPHostTimerHandler, NULL);
+    network_services_t *services = arg;
+
+    if(services->mask)
+        sys_timeout(STREAM_POLL_INTERVAL, lwIPHostTimerHandler, arg);
 
 #if TELNET_ENABLE
-    if(services.telnet)
+    if(services->telnet)
         telnetd_poll();
 #endif
 #if WEBSOCKET_ENABLE
-    if(services.websocket)
+    if(services->websocket)
         websocketd_poll();
 #endif
 #if FTP_ENABLE
-    if(services.ftp)
+    if(services->ftp)
         ftpd_poll();
 #endif
 }
 
 static void start_services (void *data)
 {
-#if TELNET_ENABLE
-    if(network.services.telnet && !services.telnet)
-        services.telnet = telnetd_init(network.telnet_port == 0 ? NETWORK_TELNET_PORT : network.telnet_port);
-#endif
-#if WEBSOCKET_ENABLE
-    if(network.services.websocket && !services.websocket)
-        services.websocket = websocketd_init(network.websocket_port == 0 ? NETWORK_WEBSOCKET_PORT : network.websocket_port);
-#endif
-#if FTP_ENABLE
-    if(network.services.ftp && !services.ftp)
-        services.ftp = ftpd_init(network.ftp_port == 0 ? NETWORK_FTP_PORT : network.ftp_port);
-#endif
-#if HTTP_ENABLE
-    if(network.services.http && !services.http)
-        services.http = httpd_init(network.http_port);
-#endif
+    networking_start_services(eth_netif, &network);
+
 #if TELNET_ENABLE || WEBSOCKET_ENABLE || FTP_ENABLE
-    sys_timeout(STREAM_POLL_INTERVAL, lwIPHostTimerHandler, NULL);
+    sys_timeout(STREAM_POLL_INTERVAL, lwIPHostTimerHandler, &network.services);
 #endif
 
-    if(!network_status.ip_aquired) {
-        network_status.ip_aquired = On;
+    if(!network.status.ip_aquired) {
+        network.status.ip_aquired = On;
         status_event_publish((network_flags_t){ .ip_aquired = On });
     }
 }
@@ -246,14 +232,14 @@ static void eth_event_handler (void *arg, esp_event_base_t event_base, int32_t e
 
         case ETHERNET_EVENT_CONNECTED:
             esp_eth_ioctl(*(esp_eth_handle_t *)event_data, ETH_CMD_G_MAC_ADDR, mac_addr);
-            network_status.link_up = On;
-            if(network.ip_mode != IpMode_DHCP) {
+            network.status.link_up = On;
+            if(network.cfg.ip_mode != IpMode_DHCP) {
 
                 static esp_netif_ip_info_t info;
 
-                get_addr(&info.ip, network.ip);
-                get_addr(&info.netmask, network.mask);
-                get_addr(&info.gw, network.gateway);
+                get_addr(&info.ip, network.cfg.ip);
+                get_addr(&info.netmask, network.cfg.mask);
+                get_addr(&info.gw, network.cfg.gateway);
 
                 ip_info = &info;
                 task_add_immediate(start_services, NULL);
@@ -263,7 +249,7 @@ static void eth_event_handler (void *arg, esp_event_base_t event_base, int32_t e
 
         case ETHERNET_EVENT_DISCONNECTED:
             ip_info = NULL;
-            network_status.link_up = Off;
+            network.status.link_up = Off;
             status_event_publish((network_flags_t){ .link_up = On });
             break;
 /*
@@ -294,18 +280,16 @@ bool enet_start (void)
     if(!enet_enabled || esp_netif_init() != ESP_OK)
         return false;
 
-    esp_netif_t *eth_netif;
-
-    memcpy(&network, &ethernet, sizeof(network_settings_t));
+    memcpy(&network.cfg, &ethernet, sizeof(network_settings_t));
 
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    if(network.ip_mode != IpMode_DHCP) {
+    if(network.cfg.ip_mode != IpMode_DHCP) {
 
         esp_netif_ip_info_t static_ip;
-        get_addr(&static_ip.ip, network.ip);
-        get_addr(&static_ip.gw, network.gateway);
-        get_addr(&static_ip.netmask, network.mask);
+        get_addr(&static_ip.ip, network.cfg.ip);
+        get_addr(&static_ip.gw, network.cfg.gateway);
+        get_addr(&static_ip.netmask, network.cfg.mask);
 
         const esp_netif_inherent_config_t eth_behav_cfg = {
             .get_ip_event = IP_EVENT_ETH_GOT_IP,
@@ -376,12 +360,12 @@ bool enet_start (void)
     /* start Ethernet driver state machine */
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
-    netif_index_to_name(1, if_name);
+    netif_index_to_name(1, network.if_name);
 #if LWIP_NETIF_HOSTNAME
-    netif_set_hostname(netif_default, network.hostname);
+    netif_set_hostname(netif_default, network.cfg.hostname);
 #endif
 
-    network_status.interface_up = On;
+    network.status.interface_up = On;
     status_event_publish((network_flags_t){ .interface_up = On });
 
     return true;

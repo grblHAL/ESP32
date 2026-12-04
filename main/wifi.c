@@ -65,16 +65,15 @@ const static int SCANNING_BIT = BIT1;
 const static int APSTA_BIT = BIT2;
 
 static EventGroupHandle_t wifi_event_group;
-static network_settings_t network;
-static network_services_t services = {0}, allowed_services;
+static network_services_t allowed_services;
 static wifi_config_t wifi_sta_config;
 static SemaphoreHandle_t aplist_mutex = NULL;
 static ap_list_t ap_list = {0};
 static wifi_settings_t wifi;
 static nvs_address_t nvs_address;
 static esp_netif_t *sta_netif = NULL, *ap_netif = NULL;
-static network_flags_t sta_status = {}, ap_status = {};
-static char netservices[NETWORK_SERVICES_LEN] = "", sta_if_name[NETIF_NAMESIZE] = "", ap_if_name[NETIF_NAMESIZE] = "";
+static char netservices[NETWORK_SERVICES_LEN] = "";
+static netadapter_t sta_ad, ap_ad;
 static char *country_codes[] = {
     "01", "AT", "AU", "BE", "BG", "BR", "CA", "CH", "CN", "CY", "CZ", "DE", "DK",
     "EE", "ES", "FI", "FR", "GB", "GR", "HK", "HR", "HU", "IE", "IN", "IS", "IT",
@@ -103,7 +102,7 @@ static on_mqtt_client_connected_ptr on_client_connected;
 
 static void mqtt_connection_changed (bool connected)
 {
-    ap_status.mqtt_connected = connected;
+    ap_ad.status.mqtt_connected = connected;
 
     status_event_publish((network_flags_t){ .mqtt_connected = On });
 
@@ -115,22 +114,22 @@ static void mqtt_connection_changed (bool connected)
 
 static void status_event_out (void *data)
 {
-    networking.event(sta_if_name, (network_status_t){ .value = (uint32_t)data });
+    networking.event(sta_ad.if_name, (network_status_t){ .value = (uint32_t)data });
 }
 
 static void status_event_publish (network_flags_t changed)
 {
-    task_add_immediate(status_event_out, (void *)((network_status_t){ .changed = changed, .flags = sta_status }).value);
+    task_add_immediate(status_event_out, (void *)((network_status_t){ .changed = changed, .flags = sta_ad.status }).value);
 }
 
 static void status_ap_event_out (void *data)
 {
-    networking.event(ap_if_name, (network_status_t){ .value = (uint32_t)data });
+    networking.event(ap_ad.if_name, (network_status_t){ .value = (uint32_t)data });
 }
 
 static void status_ap_event_publish (network_flags_t changed)
 {
-    task_add_immediate(status_ap_event_out, (void *)((network_status_t){ .changed = changed, .flags = ap_status }).value);
+    task_add_immediate(status_ap_event_out, (void *)((network_status_t){ .changed = changed, .flags = ap_ad.status }).value);
 }
 
 static void ap_scan (void *data)
@@ -153,8 +152,8 @@ static void ap_scan (void *data)
     if(!(xEventGroupGetBits(wifi_event_group) & SCANNING_BIT) && esp_wifi_scan_start(NULL, false) == ESP_OK)
         xEventGroupSetBits(wifi_event_group, SCANNING_BIT);
 
-    if(sta_status.ap_scan_completed) {
-        sta_status.ap_scan_completed = Off;
+    if(sta_ad.status.ap_scan_completed) {
+        sta_ad.status.ap_scan_completed = Off;
         status_event_publish((network_flags_t){ .ap_scan_completed = On });
     }
 }
@@ -190,24 +189,25 @@ static network_info_t *get_info (const char *interface)
 {
     static network_info_t info;
 
-    if(interface == sta_if_name || interface == ap_if_name) {
+    if(interface == sta_ad.if_name || interface == ap_ad.if_name) {
 
         uint8_t bmac[6];
+        netadapter_t *adapter = interface == sta_ad.if_name ? &sta_ad : &ap_ad;
+        esp_netif_t *netif = interface == sta_ad.if_name ? sta_netif : ap_netif;
 
-        memcpy(&info.status, &network, sizeof(network_settings_t));
+        memcpy(&info.status, &adapter->cfg, sizeof(network_settings_t));
 
         *info.mac = '\0';
         *info.status.ip = '\0';
         *info.status.gateway = '\0';
         *info.status.mask = '\0';
 
-        esp_netif_t *netif = interface == sta_if_name ? sta_netif : ap_netif;
 
         if(netif) {
 
             esp_netif_ip_info_t ip_info;
 
-            info.wifi_mode = interface == sta_if_name ? WiFiMode_STA : WiFiMode_AP;
+            info.wifi_mode = interface == sta_ad.if_name ? WiFiMode_STA : WiFiMode_AP;
 
             if(esp_netif_get_mac(netif, bmac) == ESP_OK)
                 strcpy(info.mac, networking_mac_to_string(bmac));
@@ -229,7 +229,7 @@ static network_info_t *get_info (const char *interface)
         info.is_ethernet = false;
         info.link_up = false;
     //    info.mbps = 100;
-        info.status.services = services;
+        info.status.services = adapter->services;
 
 #if MQTT_ENABLE
         networking_make_mqtt_clientid(info.mac, info.mqtt_client_id);
@@ -245,119 +245,47 @@ static network_info_t *get_info (const char *interface)
 
 static void lwIPHostTimerHandler (void *arg)
 {
-    if(services.mask)
-        sys_timeout(STREAM_POLL_INTERVAL, lwIPHostTimerHandler, NULL);
+    network_services_t *services = arg;
+
+    if(services->mask)
+        sys_timeout(STREAM_POLL_INTERVAL, lwIPHostTimerHandler, arg);
 
 #if TELNET_ENABLE
-    if(services.telnet)
+    if(services->telnet)
         telnetd_poll();
 #endif
 #if WEBSOCKET_ENABLE
-    if(services.websocket)
+    if(services->websocket)
         websocketd_poll();
 #endif
 #if FTP_ENABLE
-    if(services.ftp)
+    if(services->ftp)
         ftpd_poll();
 #endif
 }
 
 #endif
 
-static void start_services (bool start_ssdp)
+static void start_services (esp_netif_t *netif, netadapter_t *adapter, bool start_ssdp)
 {
-#if TELNET_ENABLE
-    if(network.services.telnet && !services.telnet)
-        services.telnet = telnetd_init(network.telnet_port);
-#endif
+    bool ssdp = adapter->cfg.services.ssdp;
 
-#if WEBSOCKET_ENABLE
-    if(network.services.websocket && !services.websocket)
-        services.websocket = websocketd_init(network.websocket_port);
-#endif
-
-#if FTP_ENABLE
-    if(network.services.ftp && !services.ftp)
-        services.ftp = ftpd_init(network.ftp_port);
-#endif
-
-#if HTTP_ENABLE
-    if(network.services.http && !services.http) {
-        services.http = httpd_init(network.http_port);
-  #if WEBDAV_ENABLE
-        if(network.services.webdav && !services.webdav)
-            services.webdav = webdav_init();
-  #endif
-    }
-  #if SSDP_ENABLE
-    if(start_ssdp && services.http && !services.ssdp)
-        services.ssdp = ssdp_init(get_info(*sta_if_name ? sta_if_name : ap_if_name));
-  #endif
-#endif
-
-#if MDNS_ENABLE
-    if(*network.hostname && network.services.mdns && !services.mdns) {
-        if((services.mdns = mdns_init() == ESP_OK)) {
-
-            mdns_hostname_set(network.hostname);
-            mdns_instance_name_set(network.hostname);
-
-            mdns_txt_item_t device_info[3] = {
-                { .key = "version", .value = GRBL_VERSION},
-                { .key = "build", .value = NULL},
-                { .key = "model", .value = "grblHAL"}
-            };
-            device_info[1].value = uitoa(GRBL_BUILD);
-            mdns_service_add(NULL, "_device-info", "_tcp", 1, device_info, 3); // ESP-IDF does not allow port 0?
-
-            if(services.http)
-                mdns_service_add(NULL, "_http", "_tcp", network.http_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
-            if(services.webdav)
-                mdns_service_add(NULL, "_webdav", "_tcp", network.http_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
-            if(services.ftp)
-                mdns_service_add(NULL, "_ftp", "_tcp", network.ftp_port, &(mdns_txt_item_t){ .key = "path", .value = "/" }, 1);
-            if(services.websocket)
-                mdns_service_add(NULL, "_websocket", "_tcp", network.websocket_port, NULL, 0);
-            if(services.telnet)
-                mdns_service_add(NULL, "_telnet", "_tcp", network.telnet_port, NULL, 0);
-        }
-    }
-#endif
-
-#if MQTT_ENABLE
-    if(!ap_status.mqtt_connected)
-        mqtt_connect(get_info(*sta_if_name ? sta_if_name : ap_if_name), &network.mqtt);
-#endif
+    adapter->cfg.services.ssdp &= start_ssdp;
+    networking_start_services(netif, adapter);
+    adapter->cfg.services.ssdp = ssdp;
 
 #if TELNET_ENABLE || WEBSOCKET_ENABLE || FTP_ENABLE
-    sys_timeout(STREAM_POLL_INTERVAL, lwIPHostTimerHandler, NULL);
+    sys_timeout(STREAM_POLL_INTERVAL, lwIPHostTimerHandler, &adapter->services);
 #endif
 }
 
-static void stop_services (void)
+static void stop_services (esp_netif_t *netif, netadapter_t *adapter)
 {
-    network_services_t running;
+    bool dns = adapter->services.dns;
 
-    running.mask = services.mask;
-    services.mask = 0;
+    networking_stop_services(netif, adapter);
 
-#if xHTTP_ENABLE
-    if(running.http)
-        httpdaemon_stop();
-#endif
-#if TELNET_ENABLE
-    if(running.telnet)
-        telnetd_stop();
-#endif
-#if WEBSOCKET_ENABLE
-    if(running.websocket)
-        websocketd_stop();
-#endif
-#if MDNS_ENABLE
-    if(running.mdns)
-        mdns_free();
-#endif
-    if(running.dns)
+    if(dns)
         dns_server_stop();
 
     xEventGroupClearBits(wifi_event_group, CONNECTED_BIT|SCANNING_BIT|APSTA_BIT);
@@ -384,9 +312,9 @@ static void ip_event_handler (void *arg, esp_event_base_t event_base, int32_t ev
             ap_list.ap_selected = wifi_sta_config.sta.ssid;
             memcpy(&ap_list.ip_addr, &((ip_event_got_ip_t *)event_data)->ip_info.ip, sizeof(ip4_addr_t));
             strcpy(ap_list.ap_status, "Connected");
-            start_services(network.services.ssdp);
-            if(services.dns) {
-                services.dns = Off;
+            start_services(sta_netif, &sta_ad, sta_ad.services.ssdp);
+            if(sta_ad.services.dns) {
+                sta_ad.services.dns = Off;
                 dns_server_stop();
             }
             if(xEventGroupGetBits(wifi_event_group) & APSTA_BIT) {
@@ -395,15 +323,15 @@ static void ip_event_handler (void *arg, esp_event_base_t event_base, int32_t ev
                 // commit to EEPROM?
             } else
                 ap_scan(NULL);
-            if(!sta_status.ip_aquired) {
-                sta_status.ip_aquired = sta_status.link_up = On;
+            if(!sta_ad.status.ip_aquired) {
+                sta_ad.status.ip_aquired = sta_ad.status.link_up = On;
                 status_event_publish((network_flags_t){ .ip_aquired = On, .link_up = On });
             }
             break;
 
         case IP_EVENT_STA_LOST_IP:
-            if(sta_status.ip_aquired) {
-                sta_status.ip_aquired = Off;
+            if(sta_ad.status.ip_aquired) {
+                sta_ad.status.ip_aquired = Off;
                 status_event_publish((network_flags_t){ .ip_aquired = On });
             }
             break;
@@ -419,12 +347,12 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
 
         case WIFI_EVENT_AP_START:
             if(xEventGroupGetBits(wifi_event_group) & APSTA_BIT) {
-                start_services(false);
-                services.dns = dns_server_start(sta_netif);
+                start_services(ap_netif, &ap_ad, false);
+                ap_ad.services.dns = dns_server_start(sta_netif);
 //                task_add_immediate(ap_scan, NULL);
             }
-            if(!ap_status.ap_started) {
-                ap_status.ap_started = ap_status.ip_aquired = sta_status.link_up = On;
+            if(!ap_ad.status.ap_started) {
+                ap_ad.status.ap_started = ap_ad.status.ip_aquired = sta_ad.status.link_up = On;
                 status_ap_event_publish((network_flags_t){ .ap_started = On, .ip_aquired = On, .link_up = On });
             }
             break;
@@ -444,11 +372,11 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
                       //  ap_scan(NULL);
                     }
                     */
-                    if(!services.dns)
-                        services.dns = dns_server_start(sta_netif);
+                    if(!ap_ad.services.dns)
+                        ap_ad.services.dns = dns_server_start(sta_netif);
                 }
             } else
-                start_services(network.services.ssdp);
+                start_services(ap_netif, &ap_ad, ap_ad.services.ssdp);
             break;
 
         case WIFI_EVENT_AP_STADISCONNECTED:
@@ -484,8 +412,8 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
             memset(&wifi_sta_config, 0, sizeof(wifi_config_t));
             esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_sta_config);
             if((xEventGroupGetBits(wifi_event_group) & APSTA_BIT) && !(xEventGroupGetBits(wifi_event_group) & CONNECTED_BIT)) {
-                if(!services.dns)
-                    services.dns = dns_server_start(sta_netif);
+                if(!ap_ad.services.dns)
+                    ap_ad.services.dns = dns_server_start(sta_netif);
 //                ap_list.ap_selected = NULL;
 //                ap_scan(NULL);
             }
@@ -495,7 +423,7 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
                 case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
                 // fall through
                 case WIFI_REASON_NO_AP_FOUND:
-                    strcpy(ap_list.ap_status, "Connection failed");
+                    strcpy(ap_list.ap_ad.status, "Connection failed");
                 // fall through
                 case WIFI_REASON_ASSOC_LEAVE:
                     memset(&wifi_sta_config, 0, sizeof(wifi_config_t));
@@ -531,8 +459,8 @@ static void wifi_event_handler (void *arg, esp_event_base_t event_base, int32_t 
                 if((ap_list.ap_records = (wifi_ap_record_t *)malloc(sizeof(wifi_ap_record_t) * ap_list.ap_num)))
                     esp_wifi_scan_get_ap_records(&ap_list.ap_num, ap_list.ap_records);
 
-                if(!sta_status.ap_scan_completed) {
-                    sta_status.ap_scan_completed = On;
+                if(!sta_ad.status.ap_scan_completed) {
+                    sta_ad.status.ap_scan_completed = On;
                     status_event_publish((network_flags_t){ .ap_scan_completed = On });
                 }
                 xSemaphoreGive(aplist_mutex);
@@ -557,36 +485,27 @@ static inline void get_addr (esp_ip4_addr_t *addr, char *ip)
     memcpy(addr, ip, sizeof(esp_ip4_addr_t));
 }
 
-static bool init_adapter (esp_netif_t *netif, network_settings_t *settings)
+static bool init_adapter (esp_netif_t *netif, network_settings_t *adapter, network_settings_t *settings)
 {
-    memcpy(&network, settings, sizeof(network_settings_t));
-
-    if(network.telnet_port == 0)
-        network.telnet_port = NETWORK_TELNET_PORT;
-    if(network.websocket_port == 0)
-        network.websocket_port = NETWORK_WEBSOCKET_PORT;
-    if(network.http_port == 0)
-        network.http_port = NETWORK_HTTP_PORT;
-    if(network.ftp_port == 0)
-        network.ftp_port = NETWORK_FTP_PORT;
+    memcpy(adapter, settings, sizeof(network_settings_t));
 
     esp_netif_ip_info_t ipInfo;
 
-    if(network.ip_mode == IpMode_Static) {
+    if(adapter->ip_mode == IpMode_Static) {
 
-        if(networking_ismemnull(&network.mask, sizeof(ip4_addr_t))) {
+        if(networking_ismemnull(&adapter->mask, sizeof(ip4_addr_t))) {
             ip4_addr_t addr;
             if(inet_pton(AF_INET, "255.255.255.0", &addr) != 1)
-                set_addr(network.mask, &addr);
+                set_addr(adapter->mask, &addr);
         }
 
-        get_addr(&ipInfo.ip, network.ip);
-        get_addr(&ipInfo.gw, network.gateway);
-        get_addr(&ipInfo.netmask, network.mask);
+        get_addr(&ipInfo.ip, adapter->ip);
+        get_addr(&ipInfo.gw, adapter->gateway);
+        get_addr(&ipInfo.netmask, adapter->mask);
         esp_netif_set_ip_info(netif, &ipInfo);
     }
 
-    return network.ip_mode == IpMode_DHCP;
+    return adapter->ip_mode == IpMode_DHCP;
 }
 
 static wifi_mode_t settingToMode (grbl_wifi_mode_t mode)
@@ -653,7 +572,7 @@ bool wifi_start (void)
 
         wifi.ap.network.ip_mode = IpMode_Static; // Only mode supported
 
-        init_adapter(ap_netif, &wifi.ap.network);
+        init_adapter(ap_netif, &ap_ad.cfg, &wifi.ap.network);
 
         esp_netif_dhcps_start(ap_netif);
 
@@ -684,7 +603,7 @@ bool wifi_start (void)
         if(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config) != ESP_OK)
             return false;
 
-        esp_netif_get_netif_impl_name(ap_netif, ap_if_name);
+        esp_netif_get_netif_impl_name(ap_netif, ap_ad.if_name);
 
         if(wifi.mode == WiFiMode_APSTA)
             xEventGroupSetBits(wifi_event_group, APSTA_BIT);
@@ -699,7 +618,7 @@ bool wifi_start (void)
 
         esp_netif_dhcpc_stop(sta_netif);
     
-        if(init_adapter(sta_netif, &wifi.sta.network))
+        if(init_adapter(sta_netif, &sta_ad.cfg, &wifi.sta.network))
             esp_netif_dhcpc_start(sta_netif);
 
         memset(&wifi_sta_config, 0, sizeof(wifi_config_t));
@@ -722,22 +641,22 @@ bool wifi_start (void)
         if(esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_sta_config) != ESP_OK)
             return false;
 
-        esp_netif_get_netif_impl_name(sta_netif, sta_if_name);
+        esp_netif_get_netif_impl_name(sta_netif, sta_ad.if_name);
 
-        if(!strcmp(ap_if_name, sta_if_name))
-            ap_if_name[2] += 1; // fck ESP
+        if(!strcmp(ap_ad.if_name, sta_ad.if_name))
+            ap_ad.if_name[2] += 1; // fck ESP
     }
 
     if(esp_wifi_start() != ESP_OK)
         return false;
 
     if(wifi.mode == WiFiMode_AP || wifi.mode == WiFiMode_APSTA) {
-        ap_status.interface_up = On;
+        ap_ad.status.interface_up = On;
         status_ap_event_publish((network_flags_t){ .interface_up = On });
     }
 
     if(wifi.mode == WiFiMode_STA || wifi.mode == WiFiMode_APSTA) {
-        sta_status.interface_up = On;
+        sta_ad.status.interface_up = On;
         status_event_publish((network_flags_t){ .interface_up = On });
     }
 
@@ -781,7 +700,8 @@ bool wifi_ap_connect (char *ssid, char *password)
 
 bool wifi_stop (void)
 {
-    stop_services();
+    stop_services(ap_netif, &ap_ad);
+    stop_services(sta_netif, &sta_ad);
 
     esp_wifi_stop();
 
