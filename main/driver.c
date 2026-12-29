@@ -1979,9 +1979,26 @@ IRAM_ATTR static void aux_irq_handler (uint8_t port, bool state)
         portYIELD_FROM_ISR();
 }
 
+__attribute__((weak)) void motor_fault_add_pin (input_signal_t *input, xbar_t *pin)
+{
+    // NOOP
+}
+
+#ifdef USE_EXPANDERS
+__attribute__((weak)) bool input_add_expander_pin (uint8_t port, xbar_t *pin)
+{
+    return false;
+}
+#endif
+
 static bool aux_claim_explicit (aux_ctrl_t *aux_ctrl)
 {
     xbar_t *pin;
+
+#ifdef USE_EXPANDERS
+    if(aux_ctrl->gpio.port == (void *)EXPANDER_PORT)
+        return input_add_expander_pin(aux_ctrl->port, (xbar_t *)aux_ctrl->input);
+#endif
 
     if(aux_ctrl->input == NULL) {
 
